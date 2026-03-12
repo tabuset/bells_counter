@@ -3,14 +3,14 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ミュージックベル音数分析ツール</title>
+    <title>ミュージックベル音数分析ツール (トラック選択機能付き)</title>
     <script src="https://unpkg.com/@tonejs/midi"></script>
     <style>
         body {
             font-family: "Helvetica Neue", Arial, "Hiragino Kaku Gothic ProN", "Hiragino Sans", Meiryo, sans-serif;
             line-height: 1.6;
             color: #333;
-            max-width: 900px; /* 横幅を少し広げました */
+            max-width: 900px;
             margin: 0 auto;
             padding: 20px;
             background-color: #f9f9f9;
@@ -48,6 +48,35 @@
         }
         .custom-file-upload:hover { background-color: #2980b9; }
 
+        /* トラック選択エリア */
+        .track-list-section {
+            background-color: #fff;
+            border: 2px solid #e0e0e0;
+            border-radius: 8px;
+            padding: 15px;
+            margin-bottom: 20px;
+            display: none; /* 初期非表示 */
+        }
+        .track-list-title {
+            font-weight: bold;
+            margin-bottom: 10px;
+            color: #2c3e50;
+            border-bottom: 1px solid #eee;
+            padding-bottom: 5px;
+        }
+        .track-item {
+            display: flex;
+            align-items: center;
+            margin-bottom: 5px;
+            padding: 5px;
+            background-color: #f9f9f9;
+            border-radius: 4px;
+        }
+        .track-item:hover { background-color: #f0f0f0; }
+        .track-item input { margin-right: 10px; transform: scale(1.2); cursor: pointer; }
+        .track-item label { cursor: pointer; flex-grow: 1; }
+        .track-info { font-size: 0.9em; color: #666; margin-left: 10px; }
+
         /* コントロールパネル */
         .controls-wrapper {
             display: none;
@@ -55,12 +84,7 @@
             display: grid;
             gap: 10px;
         }
-        /* 2カラムレイアウト (PC向け) */
-        @media (min-width: 600px) {
-            .controls-wrapper {
-                grid-template-columns: 1fr 1fr;
-            }
-        }
+        @media (min-width: 600px) { .controls-wrapper { grid-template-columns: 1fr 1fr; } }
         
         .control-group {
             background-color: #eee;
@@ -77,9 +101,7 @@
             padding: 5px;
             border-radius: 4px;
         }
-        .btn-row {
-            margin-bottom: 8px;
-        }
+        .btn-row { margin-bottom: 8px; }
         .btn {
             padding: 4px 10px;
             margin: 0 2px;
@@ -132,7 +154,6 @@
             top: 0;
             white-space: nowrap;
         }
-        /* No.列のデザイン */
         th.col-no { width: 50px; text-align: center; }
         td.col-no { 
             text-align: center; 
@@ -140,15 +161,9 @@
             color: #7f8c8d;
             background-color: #f8f9fa;
         }
-
         tr:nth-child(even) { background-color: #f2f2f2; }
         tr:hover { background-color: #e8f4fc; }
-        
-        .note-name-en {
-            font-weight: bold;
-            color: #d35400;
-            font-size: 1.1em;
-        }
+        .note-name-en { font-weight: bold; color: #d35400; font-size: 1.1em; }
         .count-badge {
             background-color: #95a5a6;
             color: white;
@@ -170,6 +185,14 @@
             </label>
             <input type="file" id="midiInput" accept=".mid,.midi">
             <p id="fileName" style="margin-top: 10px; color: #666;">ファイルが選択されていません</p>
+        </div>
+
+        <div id="trackListSection" class="track-list-section">
+            <div class="track-list-title">分析するトラック（パート）を選択してください：</div>
+            <div id="trackListContainer"></div>
+            <div style="text-align:right; margin-top:5px; font-size:0.8em; color:#666;">
+                ※ドラムや伴奏が含まれていると数が合いません。メロディのみ選択してください。
+            </div>
         </div>
 
         <div id="controlsWrapper" class="controls-wrapper" style="display:none;">
@@ -220,12 +243,12 @@
 
     <script>
         // グローバル変数
+        let loadedMidi = null;      // 読み込んだMIDIデータそのもの
         let globalNoteCounts = {}; 
         let globalTotalNotes = 0;
         
-        // 状態変数
-        let pitchShiftSteps = 0;   // ① MIDI移調用 (半音単位)
-        let jaOffsetSteps = 0;     // ② 日本語表記用 (半音単位, 12=1oct)
+        let pitchShiftSteps = 0;   
+        let jaOffsetSteps = 0;     
 
         document.getElementById('midiInput').addEventListener('change', async function(e) {
             const file = e.target.files[0];
@@ -235,16 +258,21 @@
 
             try {
                 const arrayBuffer = await file.arrayBuffer();
-                const midi = new Midi(arrayBuffer);
+                loadedMidi = new Midi(arrayBuffer);
                 
                 // リセット
                 pitchShiftSteps = 0;
                 jaOffsetSteps = 0;
                 updateDisplays();
                 
-                analyzeMidi(midi);
+                // トラック一覧を生成
+                createTrackList(loadedMidi);
+
+                // 初回解析
+                analyzeMidi();
                 
-                // グリッド表示にする
+                // 表示切替
+                document.getElementById('trackListSection').style.display = 'block';
                 const wrapper = document.getElementById('controlsWrapper');
                 wrapper.style.display = (window.innerWidth >= 600) ? 'grid' : 'block';
 
@@ -254,16 +282,76 @@
             }
         });
 
-        function analyzeMidi(midi) {
+        // トラックリストの生成
+        function createTrackList(midi) {
+            const container = document.getElementById('trackListContainer');
+            container.innerHTML = ''; // クリア
+
+            midi.tracks.forEach((track, index) => {
+                // 音符が1つもないトラックは無視する
+                if (track.notes.length === 0) return;
+
+                const div = document.createElement('div');
+                div.className = 'track-item';
+
+                // チェックボックス
+                const checkbox = document.createElement('input');
+                checkbox.type = 'checkbox';
+                checkbox.id = `track-${index}`;
+                checkbox.value = index;
+                // パーカッション(ch10)以外はデフォルトON
+                // ※Tone.js Midiでは instrument.percussion で判別可能
+                if (track.instrument.percussion) {
+                    checkbox.checked = false;
+                } else {
+                    checkbox.checked = true; 
+                }
+                
+                // 変更時に再解析
+                checkbox.addEventListener('change', analyzeMidi);
+
+                // ラベル
+                const label = document.createElement('label');
+                label.htmlFor = `track-${index}`;
+                
+                // トラック名や楽器名を表示
+                let trackName = track.name || `Track ${index + 1}`;
+                let instrumentName = track.instrument.name || "Unknown Instrument";
+                let noteCount = track.notes.length;
+
+                label.innerHTML = `
+                    <strong>${trackName}</strong> 
+                    <span class="track-info">
+                        (楽器: ${instrumentName}, 音数: ${noteCount})
+                    </span>
+                `;
+
+                div.appendChild(checkbox);
+                div.appendChild(label);
+                container.appendChild(div);
+            });
+        }
+
+        // 解析実行 (チェックされたトラックのみ対象)
+        function analyzeMidi() {
+            if (!loadedMidi) return;
+
             globalNoteCounts = {};
             globalTotalNotes = 0;
 
-            midi.tracks.forEach(track => {
-                track.notes.forEach(note => {
-                    const midiNumber = note.midi;
-                    globalNoteCounts[midiNumber] = (globalNoteCounts[midiNumber] || 0) + 1;
-                    globalTotalNotes++;
-                });
+            const checkboxes = document.querySelectorAll('#trackListContainer input[type="checkbox"]');
+            
+            checkboxes.forEach(box => {
+                if (box.checked) {
+                    const trackIndex = parseInt(box.value);
+                    const track = loadedMidi.tracks[trackIndex];
+                    
+                    track.notes.forEach(note => {
+                        const midiNumber = note.midi;
+                        globalNoteCounts[midiNumber] = (globalNoteCounts[midiNumber] || 0) + 1;
+                        globalTotalNotes++;
+                    });
+                }
             });
 
             renderTable();
@@ -295,7 +383,6 @@
 
         // 表示の更新
         function updateDisplays() {
-            // ①の表示
             const pDisplay = document.getElementById('pitch-shift-display');
             const pOct = pitchShiftSteps / 12;
             if (pOct === 0) {
@@ -306,13 +393,11 @@
                 pDisplay.style.color = pOct > 0 ? "#27ae60" : "#e67e22";
             }
 
-            // ②の表示
             const jDisplay = document.getElementById('ja-shift-display');
             if (jaOffsetSteps === 0) {
                 jDisplay.textContent = "標準";
                 jDisplay.style.color = "#333";
             } else {
-                // 半音単位での表示
                 const sign = jaOffsetSteps > 0 ? "+" : "";
                 jDisplay.textContent = `${sign}${jaOffsetSteps} 半音`;
                 jDisplay.style.color = jaOffsetSteps > 0 ? "#27ae60" : "#e67e22";
@@ -324,7 +409,6 @@
             const shiftedCounts = {};
             let shiftedMidiNumbers = [];
 
-            // ① 移調(Pitch Shift)を適用して集計
             Object.keys(globalNoteCounts).forEach(originalMidi => {
                 const count = globalNoteCounts[originalMidi];
                 const newMidi = parseInt(originalMidi) + pitchShiftSteps;
@@ -332,12 +416,8 @@
                 shiftedMidiNumbers.push(newMidi);
             });
 
-            // 高い音順にソート (降順)
             shiftedMidiNumbers.sort((a, b) => b - a);
-            
-            // 使用している音の総数（番号付けのため）
             const totalUniqueNotes = shiftedMidiNumbers.length;
-
             const tbody = document.getElementById('tableBody');
             const table = document.getElementById('resultTable');
             const summary = document.getElementById('summary');
@@ -345,13 +425,12 @@
             tbody.innerHTML = '';
 
             if (totalUniqueNotes === 0) {
-                summary.textContent = "音符が見つかりませんでした。";
+                summary.textContent = "音符が見つかりませんでした。トラックを選択してください。";
                 summary.style.display = "block";
                 table.style.display = "none";
                 return;
             }
 
-            // 音域取得
             const maxNote = getNoteName(shiftedMidiNumbers[0]);
             const minNote = getNoteName(shiftedMidiNumbers[totalUniqueNotes - 1]);
 
@@ -363,22 +442,12 @@
             summary.style.display = "block";
             table.style.display = "table";
 
-            // ループ処理
             shiftedMidiNumbers.forEach((midiNum, index) => {
                 const count = shiftedCounts[midiNum];
                 const tr = document.createElement('tr');
-
-                // 音名取得
                 const noteNameEn = getNoteName(midiNum);
-                
-                // ② 日本語音名 (jaOffsetSteps を適用)
                 const noteNameJa = getJapaneseNoteName(midiNum, jaOffsetSteps);
-
                 const badgeClass = count >= 10 ? 'count-badge high-count' : 'count-badge';
-                
-                // 番号の計算:
-                // リストは「高い音順」だが、番号は「低い音から1, 2...」と振りたい。
-                // 例: 5音ある場合、index 0(最高音) は No.5、index 4(最低音) は No.1
                 const bellNumber = totalUniqueNotes - index;
 
                 tr.innerHTML = `
@@ -392,16 +461,12 @@
             });
         }
 
-        // 英語音名 (C#4 / Db4)
         function getNoteName(midi) {
             const notes = ["C", "C#|Db", "D", "D#|Eb", "E", "F", "F#|Gb", "G", "G#|Ab", "A", "A#|Bb", "B"];
             const octave = Math.floor(midi / 12) - 1;
-            
             if (midi < 0) return "Too Low";
-
             const noteIndex = midi % 12;
             const noteBase = notes[noteIndex];
-
             if (noteBase.includes("|")) {
                 const parts = noteBase.split("|");
                 return `${parts[0]}${octave} / ${parts[1]}${octave}`;
@@ -410,31 +475,16 @@
             }
         }
 
-        // 日本語音名 (C5=72基準, 半音シフト対応)
         function getJapaneseNoteName(midi, offsetSteps) {
             const notes = ["ド", "ド# / レ♭", "レ", "レ# / ミ♭", "ミ", "ファ", "ファ# / ソ♭", "ソ", "ソ# / ラ♭", "ラ", "ラ# / シ♭", "シ"];
-            
-            // 計算用のMIDI番号 (表示用にズラした値)
             let effectiveMidi = midi + offsetSteps;
-            
             if (effectiveMidi < 0) return "範囲外";
-
             const noteIndex = effectiveMidi % 12;
             const noteName = notes[noteIndex];
-            
             let suffix = "";
-            
-            // C5(72)基準の判定
-            if (effectiveMidi >= 84) {
-                suffix = " (高)";
-            } else if (effectiveMidi < 72) {
-                suffix = " (低)";
-            } else if (effectiveMidi === 72) {
-                suffix = " (真ん中)";
-            } else {
-                suffix = "";
-            }
-            
+            if (effectiveMidi >= 84) suffix = " (高)";
+            else if (effectiveMidi < 72) suffix = " (低)";
+            else if (effectiveMidi === 72) suffix = " (真ん中)";
             return noteName + suffix;
         }
     </script>
